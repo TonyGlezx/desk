@@ -1,0 +1,14 @@
+{
+  "name": "MarkItDown",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "required": ["path"],
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Stored media path to convert to markdown"
+      }
+    }
+  }
+}

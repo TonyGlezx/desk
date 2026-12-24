@@ -1,0 +1,15 @@
+{
+  "name": "Hero",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "required": ["hero_id"],
+    "properties": {
+      "hero_id": {
+        "type": "string",
+        "enum": ["signal", "desk", "order"],
+        "description": "Schema id to return"
+      }
+    }
+  }
+}

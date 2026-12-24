@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Run one shell command on the desk-bot computer.
+
+The bot lives in this distrobox. desk-bot is a second container, started from
+~/.bashrc. This process never calls podman. It hands the command to a host
+socat listener, which is the only thing that runs podman exec.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+HOST_EXEC = os.environ.get("DESK_HOST_EXEC", "/usr/bin/distrobox-host-exec")
+WORK = os.environ.get("DESK_COMPUTER_WORK", os.path.join(os.path.expanduser("~"), "desk-bot"))
+SOCKET_PATH = os.environ.get("DESK_COMPUTER_SOCK", os.path.join(WORK, "exec.sock"))
+DOOR = os.path.join(WORK, "door.py")
+MAX_BYTES = 256 * 1024
+
+
+def fail(message: str) -> None:
+    sys.stdout.write(json.dumps({"error": message}) + "\n")
+    sys.exit(1)
+
+
+def request() -> dict:
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        fail("request must be a JSON object")
+    if not isinstance(payload, dict):
+        fail("request must be a JSON object")
+    return payload
+
+
+def command(payload: dict) -> str:
+    value = payload.get("command")
+    if not isinstance(value, str) or value.strip() == "":
+        fail("command is required")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        fail("command must be one line")
+    return value
+
+
+def ensure_computer() -> None:
+    os.makedirs(WORK, exist_ok=True)
+    if os.path.exists(SOCKET_PATH):
+        return
+    if not os.path.isfile(HOST_EXEC) or not os.access(HOST_EXEC, os.X_OK):
+        fail("bot computer is not running")
+    # Host user namespace. Calling the host podman binary directly from this
+    # container breaks the rootless runtime.
+    subprocess.run(
+        [HOST_EXEC, "podman", "start", "desk-bot"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if not os.path.exists(SOCKET_PATH):
+        if not os.path.isfile(DOOR):
+            fail("bot computer door is missing")
+        subprocess.run(
+            [HOST_EXEC, "python3", DOOR],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(50):
+            if os.path.exists(SOCKET_PATH):
+                break
+            time.sleep(0.1)
+
+
+def run(cmd: str) -> dict:
+    ensure_computer()
+    if not os.path.exists(SOCKET_PATH):
+        fail("bot computer is not running")
+    client = socket.socket(socket.AF_UNIX)
+    try:
+        client.settimeout(120)
+        client.connect(SOCKET_PATH)
+        client.sendall((cmd + "\n").encode())
+        client.shutdown(socket.SHUT_WR)
+        chunks = []
+        total = 0
+        while total < MAX_BYTES:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        fail("bot computer did not answer")
+    finally:
+        client.close()
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if len(text) >= MAX_BYTES:
+        text = text[:MAX_BYTES] + "\n[truncated]"
+    return {"stdout": text, "work": "/work"}
+
+
+def main() -> None:
+    payload = request()
+    sys.stdout.write(json.dumps(run(command(payload))) + "\n")
+
+
+if __name__ == "__main__":
+    main()

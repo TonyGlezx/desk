@@ -1,0 +1,31 @@
+{
+  "name": "Media",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "required": ["action"],
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["upload", "get"],
+        "description": "Method"
+      },
+      "filename": {
+        "type": "string",
+        "description": "Original file name for upload"
+      },
+      "mime": {
+        "type": "string",
+        "description": "Media type for upload"
+      },
+      "data": {
+        "type": "string",
+        "description": "Base64 file bytes for upload"
+      },
+      "id": {
+        "type": "string",
+        "description": "Media id for get"
+      }
+    }
+  }
+}

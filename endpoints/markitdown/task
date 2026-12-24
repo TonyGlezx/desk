@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""MarkItDown endpoint. Converts one stored media file to markdown."""
+
+import json
+import os
+import sys
+
+from markitdown import (
+    FileConversionException,
+    MarkItDown,
+    MissingDependencyException,
+    StreamInfo,
+    UnsupportedFormatException,
+)
+
+
+def fail(message: str) -> None:
+    sys.stdout.write(json.dumps({"error": message}) + "\n")
+    sys.exit(1)
+
+
+def main() -> None:
+    raw = sys.stdin.read()
+    try:
+        request = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        fail("request body must be JSON")
+        return
+
+    path = request.get("path") if isinstance(request, dict) else None
+    if not isinstance(path, str) or not path:
+        fail("path is required")
+        return
+
+    data_root = os.environ.get("DESK_DATA", "data")
+    media_root = os.path.realpath(os.path.join(data_root, "media"))
+    real = os.path.realpath(path)
+    if real != media_root and not real.startswith(media_root + os.sep):
+        fail("path is outside the media store")
+        return
+    if not os.path.isfile(real):
+        fail("media file is missing")
+        return
+
+    filename = os.path.basename(real)
+    mime = ""
+    if real.endswith(".bin"):
+        meta_path = real[: -len(".bin")] + ".json"
+        try:
+            with open(meta_path, encoding="utf-8") as handle:
+                meta = json.load(handle)
+            if isinstance(meta, dict):
+                if isinstance(meta.get("filename"), str) and meta["filename"]:
+                    filename = meta["filename"]
+                if isinstance(meta.get("mime"), str):
+                    mime = meta["mime"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    extension = os.path.splitext(filename)[1]
+    stream_info = StreamInfo(
+        mimetype=mime or None,
+        extension=extension or None,
+        filename=filename,
+        local_path=real,
+    )
+    converter = MarkItDown(enable_plugins=False)
+    try:
+        result = converter.convert_local(real, stream_info=stream_info)
+    except UnsupportedFormatException as error:
+        fail(str(error) or "MarkItDown does not support this file.")
+        return
+    except FileConversionException as error:
+        fail(str(error) or "MarkItDown could not convert this file.")
+        return
+    except MissingDependencyException as error:
+        fail(str(error) or "MarkItDown is missing a converter dependency.")
+        return
+    except Exception as error:
+        fail(str(error) or "MarkItDown conversion failed.")
+        return
+
+    markdown = result.markdown if isinstance(result.markdown, str) else ""
+    if not markdown.strip():
+        fail("MarkItDown returned empty markdown.")
+        return
+    sys.stdout.write(json.dumps({"markdown": markdown, "filename": filename}) + "\n")
+
+
+if __name__ == "__main__":
+    main()

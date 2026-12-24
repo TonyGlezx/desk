@@ -1,0 +1,560 @@
+#!/usr/bin/python3
+"""RAG endpoint. BM25 search over passages in a local SQLite FTS5 index."""
+
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parents[2]
+DATA_ROOT = APP_ROOT / "data"
+RAG_DIR = DATA_ROOT / "rag"
+SETTINGS_PATH = RAG_DIR / "settings.json"
+INDEX_PATH = RAG_DIR / "index.sqlite"
+LOCK_PATH = RAG_DIR / "index.lock"
+DEFAULT_FOLDER = DATA_ROOT / "documents"
+MEDIA_ROOT = DATA_ROOT / "media"
+CONVERT = Path(__file__).resolve().parent / "convert.py"
+VENV_PYTHON = APP_ROOT / "endpoints" / "markitdown" / ".venv" / "bin" / "python"
+
+SKIP_DIRS = {".git", "node_modules", ".venv", "vendor", "__pycache__", "rag"}
+SKIP_EXT = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".wav", ".mp3", ".ogg", ".flac", ".aac", ".m4a",
+    ".mp4", ".mov", ".mkv", ".avi", ".webm",
+    ".sqlite", ".db", ".bin",
+}
+TEXT_EXT = {".txt", ".md", ".markdown"}
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_FILES = 2000
+MAX_ERRORS = 20
+
+DEFAULTS = {
+    "folder": str(DEFAULT_FOLDER),
+    "include_uploads": False,
+    "passage_words": 400,
+    "overlap_words": 40,
+    "join_words": 40,
+    "limit": 4,
+    "stemming": False,
+}
+INDEX_KEYS = ("folder", "include_uploads", "passage_words", "overlap_words", "join_words", "stemming")
+HEADING = re.compile(r"^#{1,6}\s+(\S.*?)\s*$")
+WORD = re.compile(r"\w+", re.UNICODE)
+
+
+def fail(message: str) -> None:
+    sys.stdout.write(json.dumps({"error": message}) + "\n")
+    sys.exit(1)
+
+
+def emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload) + "\n")
+
+
+def word_count(text: str) -> int:
+    return len(text.split())
+
+
+def window_words(words: list[str], size: int, overlap: int) -> list[str]:
+    if size < 1:
+        return []
+    if overlap < 0 or overlap >= size:
+        overlap = 0
+    step = max(1, size - overlap)
+    pieces = []
+    index = 0
+    while index < len(words):
+        chunk = words[index:index + size]
+        if not chunk:
+            break
+        pieces.append(" ".join(chunk))
+        if index + size >= len(words):
+            break
+        index += step
+    return pieces
+
+
+def split_sections(text: str, label: str) -> list[tuple[str, str]]:
+    heading = label
+    body: list[str] = []
+    sections: list[tuple[str, str]] = []
+    saw_heading = False
+    for line in text.splitlines():
+        match = HEADING.match(line)
+        if match:
+            if saw_heading or any(part.strip() for part in body):
+                sections.append((heading, "\n".join(body)))
+            saw_heading = True
+            heading = match.group(1).strip()
+            body = []
+        else:
+            body.append(line)
+    sections.append((heading, "\n".join(body)))
+    if not saw_heading:
+        return [(label, text)]
+    kept = [(name, chunk) for name, chunk in sections if chunk.strip()]
+    return kept or [(label, text)]
+
+
+def paragraphs_of(body: str) -> list[str]:
+    return [part.strip() for part in re.split(r"\n\s*\n", body.strip()) if part.strip()]
+
+
+def chunk_paragraphs(parts: list[str], passage_words: int, overlap_words: int, join_words: int) -> list[str]:
+    pieces: list[str] = []
+    group: list[str] = []
+    count = 0
+
+    def flush() -> None:
+        nonlocal group, count
+        if group:
+            pieces.append("\n\n".join(group))
+        group = []
+        count = 0
+
+    for part in parts:
+        count_part = word_count(part)
+        if count_part > passage_words:
+            flush()
+            pieces.extend(window_words(part.split(), passage_words, overlap_words))
+            continue
+        if count and count + count_part > passage_words:
+            flush()
+        group.append(part)
+        count += count_part
+        if count >= join_words:
+            flush()
+    flush()
+    return pieces
+
+
+def passages_for(text: str, label: str, settings: dict) -> list[tuple[str, str]]:
+    found = []
+    for heading, body in split_sections(text, label):
+        parts = paragraphs_of(body)
+        if not parts and body.strip():
+            parts = [body.strip()]
+        for piece in chunk_paragraphs(parts, settings["passage_words"], settings["overlap_words"], settings["join_words"]):
+            cleaned = piece.strip()
+            if cleaned:
+                found.append((heading or label, cleaned))
+    return found
+
+
+def fingerprint(settings: dict) -> str:
+    return json.dumps({key: settings[key] for key in INDEX_KEYS}, sort_keys=True)
+
+
+def load_settings() -> dict:
+    settings = dict(DEFAULTS)
+    if SETTINGS_PATH.is_file():
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            saved = {}
+        if isinstance(saved, dict):
+            for key in DEFAULTS:
+                if key in saved:
+                    settings[key] = saved[key]
+    return normalize(settings)
+
+
+def normalize(settings: dict) -> dict:
+    folder = settings.get("folder")
+    if not isinstance(folder, str) or not folder.strip():
+        fail("folder is required")
+    resolved = Path(folder).expanduser().resolve()
+    passage = require_int(settings.get("passage_words"), "passage size", 50, 2000)
+    overlap = require_int(settings.get("overlap_words"), "overlap", 0, passage - 1)
+    join = require_int(settings.get("join_words"), "join size", 1, passage)
+    limit = require_int(settings.get("limit"), "passages returned", 1, 20)
+    include_uploads = settings.get("include_uploads")
+    stemming = settings.get("stemming")
+    if not isinstance(include_uploads, bool):
+        fail("include chat uploads must be true or false")
+    if not isinstance(stemming, bool):
+        fail("stemming must be true or false")
+    reject_folder(resolved)
+    return {
+        "folder": str(resolved),
+        "include_uploads": include_uploads,
+        "passage_words": passage,
+        "overlap_words": overlap,
+        "join_words": join,
+        "limit": limit,
+        "stemming": stemming,
+    }
+
+
+def require_int(value, label: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        fail(f"{label} must be a whole number")
+    if value < low or value > high:
+        fail(f"{label} must be from {low} to {high}")
+    return value
+
+
+def reject_folder(folder: Path) -> None:
+    blocked = {Path("/"), APP_ROOT, APP_ROOT / "endpoints", APP_ROOT / "vendor", APP_ROOT / "node_modules", RAG_DIR}
+    if folder in blocked:
+        fail("choose a documents folder")
+
+
+def save_settings(settings: dict) -> None:
+    RAG_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = SETTINGS_PATH.with_suffix(".json.next")
+    temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, SETTINGS_PATH)
+
+
+def apply_patch(current: dict, request: dict) -> dict:
+    merged = dict(current)
+    for key in DEFAULTS:
+        if key in request:
+            merged[key] = request[key]
+    return normalize(merged)
+
+
+def tokenizer(settings: dict) -> str:
+    if settings["stemming"]:
+        return "porter unicode61"
+    return "unicode61"
+
+
+def read_text_file(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def convert_file(path: Path, filename: str, mime: str) -> str:
+    extension = path.suffix.lower()
+    if extension in TEXT_EXT or (filename and Path(filename).suffix.lower() in TEXT_EXT):
+        return read_text_file(path)
+    if not VENV_PYTHON.is_file():
+        fail("MarkItDown is not installed")
+    try:
+        completed = subprocess.run(
+            [str(VENV_PYTHON), str(CONVERT)],
+            input=json.dumps({"path": str(path), "filename": filename, "mime": mime}),
+            text=True,
+            capture_output=True,
+            timeout=90,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("MarkItDown timed out")
+    raw = completed.stdout.strip()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if completed.returncode != 0 or not isinstance(payload, dict) or payload.get("error"):
+        message = payload.get("error") if isinstance(payload, dict) else None
+        if not isinstance(message, str) or not message:
+            message = completed.stderr.strip() or "MarkItDown conversion failed."
+        raise RuntimeError(message)
+    markdown = payload.get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise RuntimeError("MarkItDown returned empty markdown.")
+    return markdown
+
+
+def relative_label(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except ValueError:
+        return path.name
+
+
+def iter_documents(folder: Path):
+    count = 0
+    for directory, dirnames, filenames in os.walk(folder, followlinks=False):
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS and not name.startswith(".")]
+        for name in filenames:
+            if name.startswith("."):
+                continue
+            path = Path(directory) / name
+            if path.suffix.lower() in SKIP_EXT:
+                continue
+            count += 1
+            if count > MAX_FILES:
+                raise RuntimeError(f"the folder has more than {MAX_FILES} files")
+            yield path, path.name, ""
+
+
+def iter_uploads():
+    if not MEDIA_ROOT.is_dir():
+        return
+    for sidecar in sorted(MEDIA_ROOT.glob("*.json")):
+        try:
+            meta = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("kind") != "file":
+            continue
+        raw_path = meta.get("path")
+        filename = meta.get("filename") if isinstance(meta.get("filename"), str) else sidecar.stem
+        mime = meta.get("mime") if isinstance(meta.get("mime"), str) else ""
+        if not isinstance(raw_path, str):
+            continue
+        path = Path(raw_path)
+        if path.suffix.lower() in SKIP_EXT and path.suffix.lower() != ".bin":
+            continue
+        yield path, filename or path.name, mime
+
+
+def inside(path: Path, root: Path) -> bool:
+    real = path.resolve()
+    base = root.resolve()
+    return real == base or base in real.parents
+
+
+def collect_sources(settings: dict) -> list[tuple[Path, str, str, str]]:
+    folder = Path(settings["folder"])
+    if not folder.is_dir():
+        fail("folder does not exist")
+    sources = []
+    for path, filename, mime in iter_documents(folder):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if not inside(path, folder):
+            continue
+        sources.append((path, filename, mime, relative_label(path, folder)))
+    if settings["include_uploads"]:
+        for path, filename, mime in iter_uploads():
+            if not path.is_file():
+                continue
+            if not inside(path, MEDIA_ROOT):
+                continue
+            label = f"uploads/{filename}"
+            sources.append((path, filename, mime, label))
+    return sources
+
+
+def build_index(settings: dict) -> dict:
+    RAG_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = INDEX_PATH.with_suffix(".sqlite.next")
+    if temporary.exists():
+        temporary.unlink()
+    connection = sqlite3.connect(temporary)
+    errors = []
+    files = 0
+    passage_count = 0
+    try:
+        try:
+            sources = collect_sources(settings)
+        except RuntimeError as error:
+            fail(str(error))
+        connection.execute(
+            f"CREATE VIRTUAL TABLE passages USING fts5(path, heading, body, tokenize = '{tokenizer(settings)}')"
+        )
+        connection.execute("CREATE TABLE info (key TEXT PRIMARY KEY, value TEXT)")
+        for path, filename, mime, label in sources:
+            try:
+                size = path.stat().st_size
+            except OSError as error:
+                remember(errors, label, str(error))
+                continue
+            if size > MAX_FILE_BYTES:
+                remember(errors, label, "file is larger than 20 MiB")
+                continue
+            if size == 0:
+                continue
+            try:
+                text = convert_file(path, filename, mime)
+            except Exception as error:
+                remember(errors, label, str(error) or "conversion failed")
+                continue
+            pieces = passages_for(text, Path(filename).name or label, settings)
+            if not pieces:
+                remember(errors, label, "no text to index")
+                continue
+            files += 1
+            for heading, body in pieces:
+                connection.execute(
+                    "INSERT INTO passages(path, heading, body) VALUES (?, ?, ?)",
+                    (label, heading, body),
+                )
+                passage_count += 1
+        indexed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        connection.execute("INSERT INTO info(key, value) VALUES ('fingerprint', ?)", (fingerprint(settings),))
+        connection.execute("INSERT INTO info(key, value) VALUES ('indexed_at', ?)", (indexed_at,))
+        connection.execute("INSERT INTO info(key, value) VALUES ('files', ?)", (str(files),))
+        connection.execute("INSERT INTO info(key, value) VALUES ('passages', ?)", (str(passage_count),))
+        connection.execute("INSERT INTO info(key, value) VALUES ('errors', ?)", (json.dumps(errors),))
+        connection.commit()
+    except SystemExit:
+        if temporary.exists():
+            temporary.unlink()
+        raise
+    finally:
+        connection.close()
+    os.replace(temporary, INDEX_PATH)
+    for suffix in ("-wal", "-shm"):
+        leftover = Path(str(temporary) + suffix)
+        if leftover.exists():
+            leftover.unlink()
+    return {
+        "files": files,
+        "passages": passage_count,
+        "indexed_at": indexed_at,
+        "errors": errors,
+        "stale": False,
+    }
+
+
+def remember(errors: list, path: str, message: str) -> None:
+    if len(errors) < MAX_ERRORS:
+        errors.append({"path": path, "error": message})
+
+
+def read_info() -> dict:
+    empty = {"files": 0, "passages": 0, "indexed_at": "", "errors": [], "fingerprint": ""}
+    if not INDEX_PATH.is_file():
+        return empty
+    try:
+        connection = sqlite3.connect(f"file:{INDEX_PATH}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return empty
+    try:
+        rows = dict(connection.execute("SELECT key, value FROM info"))
+    except sqlite3.Error:
+        return empty
+    finally:
+        connection.close()
+    try:
+        errors = json.loads(rows.get("errors", "[]"))
+    except json.JSONDecodeError:
+        errors = []
+    return {
+        "files": int(rows.get("files") or 0),
+        "passages": int(rows.get("passages") or 0),
+        "indexed_at": rows.get("indexed_at") or "",
+        "errors": errors if isinstance(errors, list) else [],
+        "fingerprint": rows.get("fingerprint") or "",
+    }
+
+
+def status_payload(settings: dict) -> dict:
+    info = read_info()
+    stale = info["fingerprint"] != fingerprint(settings) or not INDEX_PATH.is_file()
+    return {
+        **settings,
+        "files": info["files"],
+        "passages": info["passages"],
+        "indexed_at": info["indexed_at"],
+        "errors": info["errors"],
+        "stale": stale,
+    }
+
+
+def fts_query(text: str) -> str:
+    seen = []
+    for token in WORD.findall(text):
+        key = token.casefold()
+        if len(key) < 2 or key in seen:
+            continue
+        seen.append(key)
+        if len(seen) == 32:
+            break
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in seen)
+
+
+def search(settings: dict, query: str) -> dict:
+    if not isinstance(query, str) or not query.strip():
+        fail("query is required")
+    match = fts_query(query)
+    if not match:
+        fail("query needs at least one word")
+    if not INDEX_PATH.is_file():
+        emit({"passages": [], "note": "The document index is empty. Refresh it from Settings."})
+        return {"done": True}
+    info = read_info()
+    connection = sqlite3.connect(f"file:{INDEX_PATH}?mode=ro", uri=True)
+    try:
+        rows = connection.execute(
+            "SELECT path, heading, body FROM passages WHERE passages MATCH ? ORDER BY bm25(passages) LIMIT ?",
+            (match, settings["limit"]),
+        ).fetchall()
+    except sqlite3.Error as error:
+        fail(f"search failed: {error}")
+    finally:
+        connection.close()
+    passages = [{"path": path, "heading": heading, "text": body} for path, heading, body in rows]
+    payload = {"passages": passages}
+    if info["fingerprint"] != fingerprint(settings):
+        payload["note"] = "The index is older than the current settings. Refresh it from Settings."
+    if not passages and "note" not in payload:
+        payload["note"] = "No passages matched."
+    emit(payload)
+    return {"done": True}
+
+
+def with_lock(function):
+    RAG_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(LOCK_PATH, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return function()
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+
+
+def ensure_default_folder(settings: dict) -> dict:
+    if settings["folder"] == str(DEFAULT_FOLDER.resolve()) and not DEFAULT_FOLDER.exists():
+        DEFAULT_FOLDER.mkdir(parents=True, exist_ok=True)
+    return settings
+
+
+def main() -> None:
+    raw = sys.stdin.read()
+    try:
+        request = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        fail("request body must be JSON")
+        return
+    if not isinstance(request, dict):
+        fail("request body must be a JSON object")
+        return
+    action = request.get("action")
+    if action is None and isinstance(request.get("query"), str):
+        action = "search"
+    if action is None:
+        action = "settings"
+    if action not in {"settings", "set_settings", "reindex", "search"}:
+        fail("unknown action")
+        return
+
+    def run() -> None:
+        settings = ensure_default_folder(load_settings())
+        if action == "settings":
+            emit(status_payload(settings))
+            return
+        if action == "set_settings":
+            updated = apply_patch(settings, request)
+            if updated["folder"] == str(DEFAULT_FOLDER.resolve()):
+                DEFAULT_FOLDER.mkdir(parents=True, exist_ok=True)
+            elif not Path(updated["folder"]).is_dir():
+                fail("folder does not exist")
+            save_settings(updated)
+            emit(status_payload(updated))
+            return
+        if not Path(settings["folder"]).is_dir():
+            fail("folder does not exist")
+        if action == "reindex":
+            built = build_index(settings)
+            emit({**status_payload(settings), **built, "stale": False})
+            return
+        search(settings, request.get("query") if isinstance(request.get("query"), str) else "")
+
+    with_lock(run)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,18 @@
+{
+  "name": "Manage",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["list", "archive", "restore", "delete", "delete_archived"],
+        "description": "Method. Defaults to list."
+      },
+      "id": {
+        "type": "string",
+        "description": "Endpoint id for archive, restore, delete, or delete_archived"
+      }
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "name": "Infer",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "required": ["messages"],
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["settings", "set_context", "models", "select", "set_settings"],
+        "description": "Read settings, list models, select a model, or save model settings. Omit this for a model turn."
+      },
+      "model": {
+        "type": "string",
+        "description": "Model folder id. Used with select."
+      },
+      "context": {
+        "type": "integer",
+        "description": "Context window in tokens. Used with set_context or set_settings."
+      },
+      "max_tokens": {
+        "type": "integer",
+        "description": "Maximum reply tokens. Used with set_settings."
+      },
+      "temperature": {
+        "type": "number",
+        "description": "Sampling temperature. Used with set_settings."
+      },
+      "top_k": {
+        "type": "integer",
+        "description": "Top-k sampling. Used with set_settings."
+      },
+      "top_p": {
+        "type": "number",
+        "description": "Top-p sampling. Used with set_settings."
+      },
+      "seed": {
+        "type": "integer",
+        "description": "Sampler seed. Used with set_settings."
+      },
+      "batch": {
+        "type": "integer",
+        "description": "Batch size. Used with set_settings."
+      },
+      "threads": {
+        "type": "integer",
+        "description": "CPU threads. 0 uses the llama.cpp default. Used with set_settings."
+      },
+      "thinking": {
+        "type": "boolean",
+        "description": "Allow thinking tokens. Used with set_settings."
+      },
+      "vision": {
+        "type": "boolean",
+        "description": "Accept image input. Used with set_settings."
+      },
+      "stream": {
+        "type": "boolean",
+        "description": "Write each reply token as a delta line before the final message."
+      },
+      "messages": {
+        "type": "array",
+        "description": "Chat messages for the local model"
+      },
+      "tools": {
+        "type": "array",
+        "description": "Tool declarations the model may call"
+      },
+      "images": {
+        "type": "array",
+        "description": "Image paths or data for a multimodal turn"
+      },
+      "audio": {
+        "type": "array",
+        "description": "Audio paths or data for a multimodal turn"
+      }
+    }
+  }
+}

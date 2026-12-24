@@ -1,0 +1,239 @@
+#!/usr/bin/python3
+"""Skills endpoint. Each skill is a folder that holds SKILL.md."""
+
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parents[2]
+SKILLS = Path(os.environ.get("DESK_SKILLS", APP_ROOT / "skills")).resolve()
+MAX_BYTES = 48 * 1024
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def fail(message: str) -> None:
+    sys.stdout.write(json.dumps({"error": message}) + "\n")
+    sys.exit(1)
+
+
+def emit(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload) + "\n")
+
+
+def valid_id(value: object) -> str:
+    if not isinstance(value, str) or ID_RE.fullmatch(value) is None:
+        fail("skill id must be letters, digits, hyphen, or underscore")
+    return value
+
+
+def slug(value: str) -> str:
+    text = re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+    return text[:80].strip("-")
+
+
+def add_id(request: dict) -> str:
+    raw = request.get("id")
+    skill_id = slug(raw) if isinstance(raw, str) else ""
+    if not skill_id:
+        markdown = request.get("markdown")
+        if isinstance(markdown, str):
+            skill_id = slug(parse_skill(markdown, "")["name"])
+    if not skill_id or ID_RE.fullmatch(skill_id) is None:
+        fail("Give the skill a name in SKILL.md, or type a skill id")
+    return skill_id
+
+
+def skill_dir(skill_id: str) -> Path:
+    root = SKILLS.resolve()
+    path = (root / skill_id).resolve()
+    if path.parent != root:
+        fail("skill id must stay inside the skills folder")
+    return path
+
+
+def decode_markdown(data: bytes) -> str | None:
+    if len(data) > MAX_BYTES or b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def read_text(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        fail("skill is not registered")
+    text = decode_markdown(data)
+    if text is None:
+        if len(data) > MAX_BYTES:
+            fail("SKILL.md is larger than 48 KiB")
+        fail("SKILL.md must be UTF-8 text")
+    return text
+
+
+def unquote(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1].strip()
+    return text
+
+
+def parse_skill(markdown: str, skill_id: str) -> dict:
+    name = ""
+    description = ""
+    body = markdown
+    if markdown.startswith("---\n") or markdown.startswith("---\r\n"):
+        rest = markdown.split("\n", 1)[1]
+        end = rest.find("\n---")
+        if end != -1:
+            header = rest[:end]
+            body = rest[end + 4 :]
+            if body.startswith("\r\n"):
+                body = body[2:]
+            elif body.startswith("\n"):
+                body = body[1:]
+            for line in header.splitlines():
+                if line.startswith("name:"):
+                    name = unquote(line[5:])
+                elif line.startswith("description:"):
+                    description = unquote(line[12:])
+    body = body.strip()
+    return {
+        "id": skill_id,
+        "name": name or skill_id,
+        "description": description,
+        "body": body,
+    }
+
+
+def is_active(folder: Path) -> bool:
+    path = folder / "settings.json"
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("active") is True
+
+
+def write_active(folder: Path, active: bool) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "settings.json"
+    temp = folder / f".settings.{os.getpid()}.tmp"
+    temp.write_text(json.dumps({"active": active}, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
+def write_markdown(folder: Path, markdown: str) -> None:
+    data = markdown.encode("utf-8")
+    if len(data) == 0 or markdown.strip() == "":
+        fail("SKILL.md is empty")
+    if len(data) > MAX_BYTES:
+        fail("SKILL.md is larger than 48 KiB")
+    if b"\x00" in data:
+        fail("SKILL.md must be text")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "SKILL.md"
+    temp = folder / f".SKILL.{os.getpid()}.tmp"
+    temp.write_bytes(data if data.endswith(b"\n") else data + b"\n")
+    os.replace(temp, path)
+
+
+def summary(folder: Path, markdown: str) -> dict:
+    item = parse_skill(markdown, folder.name)
+    item.pop("body", None)
+    item["active"] = is_active(folder)
+    item["bytes"] = (folder / "SKILL.md").stat().st_size
+    return item
+
+
+def list_skills() -> dict:
+    if not SKILLS.is_dir():
+        return {"skills": []}
+    items = []
+    for entry in sorted(SKILLS.iterdir(), key=lambda path: path.name):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        skill_file = entry / "SKILL.md"
+        if ID_RE.fullmatch(entry.name) is None or not skill_file.is_file() or skill_file.is_symlink():
+            continue
+        try:
+            text = decode_markdown(skill_file.read_bytes())
+        except OSError:
+            continue
+        if text is None:
+            continue
+        items.append(summary(entry, text))
+    return {"skills": items}
+
+
+def main() -> None:
+    raw = sys.stdin.read()
+    try:
+        request = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        fail("request body must be JSON")
+    if not isinstance(request, dict):
+        fail("request body must be a JSON object")
+    action = request.get("action") or "list"
+    if action == "list":
+        emit(list_skills())
+        return
+    if action == "add":
+        skill_id = add_id(request)
+    else:
+        skill_id = valid_id(request.get("id"))
+    folder = skill_dir(skill_id)
+    if action == "get":
+        if not (folder / "SKILL.md").is_file():
+            fail("skill is not registered")
+        markdown = read_text(folder / "SKILL.md")
+        item = summary(folder, markdown)
+        item["markdown"] = markdown
+        emit(item)
+        return
+    if action == "add":
+        if (folder / "SKILL.md").exists() or folder.exists():
+            fail("skill is already registered")
+        markdown = request.get("markdown")
+        if not isinstance(markdown, str):
+            fail("SKILL.md is required")
+        write_markdown(folder, markdown)
+        write_active(folder, True)
+        emit(list_skills())
+        return
+    if action == "save":
+        if not (folder / "SKILL.md").is_file():
+            fail("skill is not registered")
+        markdown = request.get("markdown")
+        if not isinstance(markdown, str):
+            fail("SKILL.md is required")
+        write_markdown(folder, markdown)
+        emit(list_skills())
+        return
+    if action == "set_active":
+        if not (folder / "SKILL.md").is_file():
+            fail("skill is not registered")
+        if not isinstance(request.get("active"), bool):
+            fail("active must be true or false")
+        write_active(folder, request["active"])
+        emit(list_skills())
+        return
+    if action == "delete":
+        if not folder.is_dir():
+            fail("skill is not registered")
+        shutil.rmtree(folder)
+        emit(list_skills())
+        return
+    fail("unknown action")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        sys.exit(1)

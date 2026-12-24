@@ -1,0 +1,26 @@
+{
+  "name": "Skills",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["list", "get", "add", "save", "set_active", "delete"],
+        "description": "List skills, read one SKILL.md, add a skill, save its file, set it active, or delete it."
+      },
+      "id": {
+        "type": "string",
+        "description": "Skill folder id. Letters, digits, hyphen, or underscore."
+      },
+      "markdown": {
+        "type": "string",
+        "description": "Full SKILL.md text, including the front matter."
+      },
+      "active": {
+        "type": "boolean",
+        "description": "Whether the skill is sent with each message. Used with set_active."
+      }
+    }
+  }
+}

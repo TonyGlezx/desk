@@ -1,0 +1,28 @@
+@import "tailwindcss" source(none);
+@source "./chatbot.tsx";
+
+@custom-variant drawer {
+  @media (width < 768px), (height < 500px) {
+    @slot;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: #ffffff;
+    color: #0d0d0d;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}

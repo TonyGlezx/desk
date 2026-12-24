@@ -1,0 +1,46 @@
+{
+  "name": "Chat",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["chat", "register", "remove", "archive", "restore", "tools"],
+        "description": "Method. Defaults to chat."
+      },
+      "messages": {
+        "type": "array",
+        "description": "Chat messages when the method is chat"
+      },
+      "stream": {
+        "type": "boolean",
+        "description": "Write each model token as a delta line before the final reply."
+      },
+      "name": {
+        "type": "string",
+        "description": "Tool name for register, remove, archive, or restore"
+      },
+      "endpoint": {
+        "type": "string",
+        "description": "Endpoint id for register"
+      },
+      "description": {
+        "type": "string",
+        "description": "Tool description for register"
+      },
+      "parameters": {
+        "type": "object",
+        "description": "Tool schema for register. Declares method, parameters, and payload when they apply."
+      },
+      "previous": {
+        "type": "string",
+        "description": "Current tool name when register edits a saved tool"
+      },
+      "archived": {
+        "type": "boolean",
+        "description": "Archived flag kept when register edits a saved tool"
+      }
+    }
+  }
+}

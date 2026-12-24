@@ -1,0 +1,14 @@
+{
+  "name": "Computer",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "required": ["command"],
+    "properties": {
+      "command": {
+        "type": "string",
+        "description": "Shell command to run on the bot computer. Its files are /work, which stays when the computer is off."
+      }
+    }
+  }
+}

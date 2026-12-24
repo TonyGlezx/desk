@@ -1,0 +1,13 @@
+{
+  "name": "Echo",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "payload": {
+        "type": "object",
+        "description": "JSON object written back by echo"
+      }
+    }
+  }
+}

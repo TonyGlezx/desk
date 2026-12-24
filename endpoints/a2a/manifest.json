@@ -1,0 +1,34 @@
+{
+  "name": "A2A",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["card", "rpc", "skills", "add_skill", "activate_skill", "deactivate_skill"],
+        "description": "Method. A JSON-RPC body is accepted when action is omitted."
+      },
+      "id": {
+        "type": "string",
+        "description": "Skill id for activate_skill or deactivate_skill"
+      },
+      "name": {
+        "type": "string",
+        "description": "Skill name for add_skill"
+      },
+      "description": {
+        "type": "string",
+        "description": "Skill description for add_skill"
+      },
+      "version": {
+        "type": "string",
+        "description": "A2A protocol version for rpc"
+      },
+      "rpc": {
+        "type": "object",
+        "description": "JSON-RPC request when the method is rpc"
+      }
+    }
+  }
+}

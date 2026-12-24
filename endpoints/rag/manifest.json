@@ -1,0 +1,46 @@
+{
+  "name": "RAG",
+  "binary": "task",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": ["settings", "set_settings", "reindex", "search"],
+        "description": "Method. A query without an action searches."
+      },
+      "query": {
+        "type": "string",
+        "description": "Words or a question to match against indexed documents"
+      },
+      "folder": {
+        "type": "string",
+        "description": "Documents folder to index"
+      },
+      "include_uploads": {
+        "type": "boolean",
+        "description": "Also index chat uploads that are files"
+      },
+      "passage_words": {
+        "type": "integer",
+        "description": "Maximum words in one passage"
+      },
+      "overlap_words": {
+        "type": "integer",
+        "description": "Words repeated between windows of a long passage"
+      },
+      "join_words": {
+        "type": "integer",
+        "description": "Join short paragraphs until a passage reaches this many words"
+      },
+      "limit": {
+        "type": "integer",
+        "description": "How many passages a search returns"
+      },
+      "stemming": {
+        "type": "boolean",
+        "description": "Match word stems. Off keeps tokens whole."
+      }
+    }
+  }
+}
