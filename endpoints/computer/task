@@ -44,34 +44,54 @@ def command(payload: dict) -> str:
     return value
 
 
+def host(*args: str) -> None:
+    subprocess.run(
+        [HOST_EXEC, *args],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def socket_answers() -> bool:
+    if not os.path.exists(SOCKET_PATH):
+        return False
+    client = socket.socket(socket.AF_UNIX)
+    try:
+        client.settimeout(1)
+        client.connect(SOCKET_PATH)
+        return True
+    except OSError:
+        return False
+    finally:
+        client.close()
+
+
+def drop_dead_socket() -> None:
+    try:
+        os.remove(SOCKET_PATH)
+    except FileNotFoundError:
+        pass
+
+
 def ensure_computer() -> None:
     os.makedirs(WORK, exist_ok=True)
-    if os.path.exists(SOCKET_PATH):
+    if socket_answers():
         return
+    drop_dead_socket()
     if not os.path.isfile(HOST_EXEC) or not os.access(HOST_EXEC, os.X_OK):
         fail("bot computer is not running")
     # Host user namespace. Calling the host podman binary directly from this
     # container breaks the rootless runtime.
-    subprocess.run(
-        [HOST_EXEC, "podman", "start", "desk-bot"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if not os.path.exists(SOCKET_PATH):
-        if not os.path.isfile(DOOR):
-            fail("bot computer door is missing")
-        subprocess.run(
-            [HOST_EXEC, "python3", DOOR],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        for _ in range(50):
-            if os.path.exists(SOCKET_PATH):
-                break
-            time.sleep(0.1)
+    host("podman", "start", "desk-bot")
+    if not os.path.isfile(DOOR):
+        fail("bot computer door is missing")
+    host("python3", DOOR)
+    for _ in range(50):
+        if socket_answers():
+            return
+        time.sleep(0.1)
 
 
 def run(cmd: str) -> dict:

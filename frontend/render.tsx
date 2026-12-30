@@ -17,7 +17,7 @@ export function renderPage(path: string): { status: number; html: string } {
   </head>
   <body>
     <div id="root">${body}</div>
-    <script src="/app.js?v=20261224-no-uuid" defer></script>
+    <script src="/app.js?v=20261230-plan" defer></script>
   </body>
 </html>`;
   return { status: page ? 200 : 404, html };

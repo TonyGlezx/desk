@@ -256,7 +256,7 @@ export function Chatbot() {
   const [contextBusy, setContextBusy] = useState(false);
   const [modelName, setModelName] = useState("gemma4");
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [maxTokensDraft, setMaxTokensDraft] = useState("512");
+  const [maxTokensDraft, setMaxTokensDraft] = useState("4096");
   const [temperatureDraft, setTemperatureDraft] = useState("1");
   const [topKDraft, setTopKDraft] = useState("64");
   const [topPDraft, setTopPDraft] = useState("0.95");
@@ -1081,7 +1081,7 @@ export function Chatbot() {
                     : `Running ${modelName}. Context window: ${contextRunning} tokens.`}
                   {contextMax != null ? ` This model was trained for up to ${contextMax} tokens.` : ""}
                   {contextMin != null ? ` Minimum ${contextMin}.` : ""}
-                  {" "}A larger window uses more memory. Changing the context, batch, threads, vision, or audio reloads the model.
+                  {" "}Reply length, temperature, top-k, top-p, seed, and thinking apply on the next message and do not reload the model. Context, batch, threads, vision, and audio reload it. This conversation stays either way.
                 </p>
                 <ul className="mb-3 flex list-none flex-col gap-2 p-0">
                   {models.length === 0 ? <li className="text-[0.85rem] text-[#6e6e6e]">No model folders found.</li> : null}
@@ -1448,6 +1448,13 @@ const markdownComponents = {
   ),
 };
 
+function preservedThinking(text: string): string {
+  return splitAssistantText(text)
+    .filter((part) => part.kind === "thinking" && part.text.trim())
+    .map((part) => `<|channel>thought\n${part.text}\n<channel|>`)
+    .join("");
+}
+
 function thinkingText(raw: string): string {
   const body = raw.replace(/^\s+/, "");
   const line = body.indexOf("\n");
@@ -1659,7 +1666,7 @@ async function streamReply(
     const error = typeof body.error === "string" ? body.error : body.error?.message;
     if (error && !body.done) throw new Error(error);
     if (body.reset) {
-      text = "";
+      text = preservedThinking(text);
       onText(text);
     }
     if (typeof body.delta === "string") {
@@ -1670,8 +1677,9 @@ async function streamReply(
       const tools = Array.isArray(body.tools_used)
         ? body.tools_used.map((tool) => tool?.name ?? "").filter(Boolean).join(", ")
         : "";
+      const reply = body.reply || text || "No reply";
       finished = {
-        text: body.reply || text || "No reply",
+        text: reply.includes("<|channel>") ? reply : `${preservedThinking(text)}${reply}`,
         model: body.model,
         tools: tools || undefined,
         contextId: body.contextId,
