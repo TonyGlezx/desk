@@ -17,6 +17,7 @@ const App = struct {
     endpoints: []const u8,
     model: []const u8,
     skills: []const u8,
+    models: []const u8,
     backend_port: u16,
 };
 
@@ -27,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
         .endpoints = init.environ_map.get("DESK_ENDPOINTS") orelse "endpoints",
         .model = init.environ_map.get("DESK_CHAT_MODEL") orelse "gemma4",
         .skills = init.environ_map.get("DESK_SKILLS") orelse "skills",
+        .models = init.environ_map.get("DESK_MODELS") orelse "models",
         .backend_port = std.fmt.parseInt(u16, init.environ_map.get("DESK_BACKEND_PORT") orelse "8787", 10) catch 8787,
     };
 
@@ -522,6 +524,16 @@ fn withToolStack(app: App, body: []const u8, stack: []const []const u8, endpoint
     return std.json.Stringify.valueAlloc(app.gpa, parsed.value, .{});
 }
 
+fn modelThinking(app: App) bool {
+    const path = std.fs.path.join(app.gpa, &.{ app.models, app.model, "settings.json" }) catch return true;
+    defer app.gpa.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(app.io, path, app.gpa, .limited(4096)) catch return true;
+    defer app.gpa.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, app.gpa, bytes, .{}) catch return true;
+    defer parsed.deinit();
+    return boolField(parsed.value, "thinking") orelse true;
+}
+
 fn askModel(app: App, messages_json: []const u8, tools: []const Tool, stream: bool) ![]u8 {
     var payload: std.Io.Writer.Allocating = .init(app.gpa);
     defer payload.deinit();
@@ -529,7 +541,9 @@ fn askModel(app: App, messages_json: []const u8, tools: []const Tool, stream: bo
     try std.json.Stringify.encodeJsonString(app.model, .{}, &payload.writer);
     try payload.writer.writeAll(",\"stream\":");
     try payload.writer.writeAll(if (stream) "true" else "false");
-    try payload.writer.writeAll(",\"think\":false,\"messages\":");
+    try payload.writer.writeAll(",\"think\":");
+    try payload.writer.writeAll(if (modelThinking(app)) "true" else "false");
+    try payload.writer.writeAll(",\"messages\":");
     try payload.writer.writeAll(messages_json);
     try payload.writer.writeAll(",\"tools\":[");
     for (tools, 0..) |tool, index| {

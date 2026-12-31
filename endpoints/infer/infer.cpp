@@ -39,7 +39,7 @@
 
 namespace {
 
-constexpr int kDefaultMaxTokens = 512;
+constexpr int kDefaultMaxTokens = 4096;
 constexpr int kDefaultContext = 4096;
 constexpr int kDefaultBatch = 512;
 constexpr int kMinContext = 512;
@@ -859,7 +859,7 @@ std::string sample_reply(Engine & engine, const StreamFn & on_piece, bool start_
         } else if (was_hidden || fed.thought || split.in_thought || split.in_tool) {
             ++thought_tokens;
         } else {
-            ++content_tokens;
+            // A partial channel tag is neither reply text nor a finished thought.
         }
         decode_tokens(engine, std::vector<llama_token>{token});
     }

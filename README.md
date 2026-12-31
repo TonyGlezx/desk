@@ -26,4 +26,12 @@ llama.cpp is not vendored here. Point the infer build at your llama.cpp checkout
 
 ## Bot computer
 
-The `computer` task runs one shell command in a separate container. It does not call the host `podman` binary itself. It writes to the socket at `DESK_COMPUTER_SOCK`. The default work folder is `$HOME/desk-bot`, mounted in that container at `/work`.
+The `computer` task runs one shell command in a separate container. It does not call the host `podman` binary itself. It writes to the socket at `DESK_COMPUTER_SOCK`. The default work folder is `$HOME/desk-bot`, mounted in that container at `/work`. `door.py` is the host listener for that socket.
+
+The computer image is `computer/Dockerfile`, based on `debian:latest`. Debian does not ship sudo, so the image installs it and allows root to run it without a password. Commands already run as root. Recreate the container from that image to keep sudo:
+
+```sh
+podman build -t desk-bot -f computer/Dockerfile computer
+podman rm -f desk-bot
+podman run -d --name desk-bot -v "$HOME/desk-bot:/work" desk-bot
+```
